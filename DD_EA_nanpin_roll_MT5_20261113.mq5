@@ -12,9 +12,17 @@
 //|    ロット倍率 = min(1, 基準ADR÷ADR)、下限 IptADRLotScaleMin。自動のみ    |
 //|  v1.04 (2026-12-24) レビュー指摘修正：CalcScaledLot の桁数をstepから算出、  |
 //|    裁量時の実効ロット再代入、ADR取得失敗時は前回倍率を保持、パネル表示調整  |
+//|  v1.05 (2026-12-24) ADR倍率の即時反映：日次キャッシュはADR値（gADRPt）のみ    |
+//|    とし、倍率（gADRScale / gADRLotScale）は毎ティック再計算。基準ADR・上下限・  |
+//|    ON/OFFを日中に変更しても反映される。ADR取得成功時にログ出力                |
+//|  v1.06 (2026-12-24) 荒さ指標をATR（5分足）に置換：                          |
+//|    荒さ = max(確定足ATR, 今の5分足の高安幅)。毎ティック再計算。              |
+//|    荒さの下降は維持時間（IptATRHoldMin、既定15分）後に5分足ごとに段階的に戻す |
+//|    上昇は即時。幅スケール下限 0.5→0.8。基準値 3000→300(Point)。            |
+//|    ATRハンドルは OnInit で一度作成、OnDeinit で解放。ログは大きく変わった時だけ |
 //+------------------------------------------------------------------+
 #property copyright "NAOKI"
-#property version   "1.04"
+#property version   "1.06"
 #include <Trade\Trade.mqh>
 
 //--- MT4の OP_BUY / OP_SELL 相当
@@ -122,13 +130,14 @@ input string                  SLSetting = "-------------------------------------
 input double                 IptSLGakuB = 0;           //　┣損切額　買い　（口座通貨額）　0で機能停止
 input double                 IptSLGakuS = 0;           //　┗損切額　売り　（口座通貨額）　0で機能停止
 
-input string                SettingADR = "-----------------------------------------------";//ADR連動ナンピン幅------------------------------------
-input emONOFFMd              SwADR_Npn = ModeONN;      //　┣ADR連動ナンピン幅　ON/OFF（実幅 = 設定幅 × ADR÷基準ADR）
-input int                   IptADRPeriod = 14;         //　┣ADR期間（日）　確定した日足から集計
-input double                IptADRBasePt = 3000;       //　┣基準ADR（Point）　この値のとき設定幅どおり
-input double               IptADRScaleMin = 0.5;       //　┣スケール下限
-input double               IptADRScaleMax = 2.0;       //　┣スケール上限
-input emONOFFMd               SwADR_Lot = ModeONN;      //　┣ADR連動ロット調整　ON/OFF（倍率 = min(1, 基準ADR÷ADR)、自動モードのみ・減らすだけ）
+input string                SettingADR = "-----------------------------------------------";//ATR連動ナンピン幅（5分足ATR）------------------------------
+input emONOFFMd              SwADR_Npn = ModeONN;      //　┣ATR連動ナンピン幅　ON/OFF（実幅 = 設定幅 × 荒さ÷基準ATR）
+input int                   IptADRPeriod = 14;         //　┣ATR期間（5分足の本数）　確定足（shift=1）から集計
+input double                IptADRBasePt = 300;        //　┣基準ATR（Point）　5分足ATRがこの値のとき設定幅どおり（パネルで確認して調整）
+input double               IptADRScaleMin = 0.8;       //　┣幅スケール下限（静かな時間に幅を縮めすぎない）
+input double               IptADRScaleMax = 2.0;       //　┣幅スケール上限
+input int                   IptATRHoldMin = 15;        //　┣荒さの戻し待ち（分）　急変で上がった荒さは、この時間は下げない（上げは即時）
+input emONOFFMd               SwADR_Lot = ModeONN;      //　┣ATR連動ロット調整　ON/OFF（倍率 = min(1, 基準ATR÷荒さ)、自動モードのみ・減らすだけ）
 input double          IptADRLotScaleMin = 0.3;         //　┗ロット倍率の下限
 
 input string                SettingAuto = "-----------------------------------------------";//自動用共通設定------------------------------------
@@ -331,11 +340,19 @@ int    gNpnStepF_1=0; int gNpnStepF_2=0;
 int    gIntvF_B1=0; int gIntvF_B2=0; int gIntvF_B3=0;
 int    gIntvF_S1=0; int gIntvF_S2=0; int gIntvF_S3=0;
 
-//--- ADR連動ナンピン幅（方法A）のキャッシュ（日足が変わったときだけ再計算）
-double   gADRPt=0;          // 直近ADR（Point換算）。OFF・取得失敗時は0
-double   gADRScale=1.0;     // ナンピン幅のスケール（1.0=設定どおり）
-double   gADRLotScale=1.0;  // ロット倍率（1.0=通常ロット。min(1, 基準ADR÷ADR)、下限 IptADRLotScaleMin）
-datetime gADRLastDay=0;     // ADRを最後に計算できた日（TimeCurrent()の日付の0:00）
+//--- ATR連動（5分足）。荒さ = max(確定足ATR, 今の5分足の高安幅)。倍率は毎ティック計算
+int      hATR5=INVALID_HANDLE;  // iATR(_Symbol, PERIOD_M5, IptADRPeriod)。OnInitで一度だけ作成、OnDeinitで解放
+double   gATRConfPt=0;          // 確定足（shift=1）のATR（Point換算）。取得失敗時は前回値を保持
+bool     gATRConfOK=false;      // 確定ATRを一度でも取得できたか（未取得の間は倍率1.0）
+bool     gATRNeedRefresh=true;  // 5分足が切り替わったら確定ATRを取り直す（失敗時は次のティックで再試行）
+datetime gATRLastM5=0;          // 直近に見た5分足の開始時刻（切り替わり検出用）
+double   gATRRawPt=0;           // 荒さの瞬時値 = max(確定ATR, 今の5分足の高安幅)（Point換算）
+double   gATRHeldPt=0;          // 倍率に使う荒さ（上昇は即時、下降は維持時間経過後に5分足ごとに半分ずつ寄せる）
+datetime gATRHoldUntil=0;       // この時刻までは荒さを下げない（急変で上がるたびに延長）
+double   gATRScale=1.0;         // ナンピン幅のスケール（1.0=設定どおり）※CalcATRScales()で毎ティック更新
+double   gATRLotScale=1.0;      // ロット倍率（1.0=通常ロット。min(1, 基準ATR÷荒さ)、下限 IptADRLotScaleMin）※同上
+double   gATRLogScale=-1;       // ログ判定用：前回ログした幅スケール
+double   gATRLogLot=-1;         // ログ判定用：前回ログしたロット倍率
 
 int gNextAry=0;
 
@@ -473,6 +490,10 @@ int OnInit()
 
    EnsureIndicators();
 
+   //5分足ATRのハンドル（一度だけ作成。期間を変えるとEAは再初期化されるので、そのとき作り直される）
+   hATR5=iATR(_Symbol,PERIOD_M5,IptADRPeriod);
+   if(hATR5==INVALID_HANDLE) Print("[ATR] iATR ハンドル作成失敗 err=",GetLastError());
+
    //緊急停止の状態を読み込み、ボタンを作る
    if(!MQLInfoInteger(MQL_TESTER))
    {
@@ -498,6 +519,8 @@ void OnDeinit(const int reason)
    EventKillTimer();
    if(hRSI!=INVALID_HANDLE) IndicatorRelease(hRSI);
    if(hBB !=INVALID_HANDLE) IndicatorRelease(hBB);
+   if(hATR5!=INVALID_HANDLE) IndicatorRelease(hATR5);
+   hATR5=INVALID_HANDLE;
    DelObjBseName_Func(IndiName1);
    DelObjBseName_Func("TXT-");
    Comment("");
@@ -1143,62 +1166,115 @@ void PosiChkFnc()
 }
 
 //+------------------------------------------------------------------+
-//| ADR（直近 IptADRPeriod 日・確定足 shift=1 から）のレンジ平均をPoint換算で返す
-//| 取得失敗時は0
+//| 確定足（shift=1）の5分足ATRを取り直す（Point換算で gATRConfPt に保存）
+//| 取得失敗時は false を返し、gATRConfPt は前回値のまま
 //+------------------------------------------------------------------+
-double CalcADRPt()
+bool FetchATRConfirmed()
 {
-   int n=IptADRPeriod;
-   if(n<=0 || _Point<=0) return(0);
+   if(hATR5==INVALID_HANDLE || _Point<=0) return(false);
 
-   double highs[];
-   double lows[];
-   if(CopyHigh(_Symbol,PERIOD_D1,1,n,highs)<n) return(0);
-   if(CopyLow(_Symbol,PERIOD_D1,1,n,lows)<n)   return(0);
+   double buf[];
+   ArraySetAsSeries(buf,true);
+   if(CopyBuffer(hATR5,0,1,1,buf)!=1) return(false);
+   //異常値ガード：EMPTY_VALUE／NaN／Inf、または0以下は取得失敗（前回値を保持）
+   if(buf[0]==EMPTY_VALUE || !MathIsValidNumber(buf[0])) return(false);
+   if(buf[0]<=0) return(false);
 
-   double sum=0;
-   for(int i=0; i<n; i++) sum+=highs[i]-lows[i];
-   return((sum/n)/_Point);
+   gATRConfPt=buf[0]/_Point;
+   gATRConfOK=true;
+   return(true);
 }
 
 //+------------------------------------------------------------------+
-//| ADR連動スケールを更新する（日が変わったときだけ再計算してキャッシュ）
-//| 取得失敗時は前回有効値を保持（起動直後は初期値1.0）。日付は記録せず次のティックで再試行する
+//| 荒さを更新する（毎ティック）
+//|   瞬時値 gATRRawPt = max(確定足ATR, 今の5分足の高安幅)  ※二重計上しないため max
+//|   倍率に使う gATRHeldPt：
+//|     上昇（瞬時値が保持値を超えた）→ 即時に追従し、維持時間を取り直す
+//|     下降 → 維持時間が過ぎ、かつ5分足が切り替わったときだけ、差の半分ずつ寄せる（段階的）
+//| 倍率は保持値から CalcATRScales() で計算する（幅は荒さに比例、ロットは荒さに反比例）
 //+------------------------------------------------------------------+
-void UpdateADRScale()
+void UpdateATRRoughness()
 {
-   if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN)
+   //5分足の切り替わりを検出し、確定ATRを取り直す
+   datetime m5=iTime(_Symbol,PERIOD_M5,0);
+   bool newM5=(m5!=gATRLastM5);
+   gATRLastM5=m5;
+   if(newM5) gATRNeedRefresh=true;
+   if(gATRNeedRefresh || !gATRConfOK)
    {
-      gADRPt=0;
-      gADRScale=1.0;
-      gADRLotScale=1.0;
+      if(FetchATRConfirmed()) gATRNeedRefresh=false;   // 失敗時は前回値を保持（次のティックで再試行）
+   }
+
+   //今動いている5分足（shift=0）の高安幅：毎ティック取得
+   double curPt=0;
+   double hi=iHigh(_Symbol,PERIOD_M5,0);
+   double lo=iLow(_Symbol,PERIOD_M5,0);
+   if(hi>0 && lo>0 && hi>=lo && _Point>0) curPt=(hi-lo)/_Point;
+
+   //起動直後（確定ATRが未取得）は倍率1.0のまま
+   if(!gATRConfOK)
+   {
+      gATRRawPt=0;
+      gATRHeldPt=0;
+      gATRHoldUntil=0;
       return;
    }
 
-   //日付判定は TimeCurrent() ベース（テスターでも動く）。日足はサーバー日付の0:00で区切られる
-   long     nowSec=(long)TimeCurrent();
-   datetime nowDay=(datetime)(nowSec-nowSec%86400);
-   if(nowDay==gADRLastDay) return;
+   gATRRawPt=MathMax(gATRConfPt,curPt);
 
-   double adr=CalcADRPt();
-   if(adr<=0 || IptADRBasePt<=0)
+   if(gATRHeldPt<=0)
    {
-      //取得失敗：倍率は前回有効値を保持（gADRPt も前回値のまま）。gADRLastDay は更新しないので次のティックで再試行
-      return;
+      //初回の取得：維持は不要
+      gATRHeldPt=gATRRawPt;
+      gATRHoldUntil=0;
    }
-
-   gADRPt=adr;
-   //ナンピン幅スケール（SwADR_Npn＝ON のときだけ）
-   gADRScale=(SwADR_Npn==ModeONN) ? MathMin(IptADRScaleMax,MathMax(IptADRScaleMin,adr/IptADRBasePt)) : 1.0;
-   //ロット倍率（SwADR_Lot＝ON のときだけ）：min(1.0, 基準ADR÷ADR)、下限でクランプ
-   gADRLotScale=(SwADR_Lot==ModeONN) ? MathMin(1.0,MathMax(IptADRLotScaleMin,IptADRBasePt/adr)) : 1.0;
-   gADRLastDay=nowDay;
-   Print("[ADR] ",TimeToString(nowDay,TIME_DATE)," ADR=",DoubleToString(adr,1),"pt 基準=",DoubleToString(IptADRBasePt,1),
-         "pt スケール=",DoubleToString(gADRScale,3)," ロット倍率=",DoubleToString(gADRLotScale,3));
+   else if(gATRRawPt>=gATRHeldPt)
+   {
+      //急変による上昇：即時反映し、維持時間を取り直す
+      if(gATRRawPt>gATRHeldPt) gATRHoldUntil=TimeCurrent()+IptATRHoldMin*60;
+      gATRHeldPt=gATRRawPt;
+   }
+   else if(TimeCurrent()>=gATRHoldUntil && newM5)
+   {
+      //下降：維持時間経過後、5分足の切り替わりごとに差の半分ずつ戻す
+      gATRHeldPt=gATRRawPt+(gATRHeldPt-gATRRawPt)*0.5;
+   }
 }
 
 //+------------------------------------------------------------------+
-//| ADR連動ロット：基準ロット×倍率を SYMBOL_VOLUME_STEP に切り捨て、最小ロット未満にはしない
+//| ATR連動の倍率を計算する（毎ティック呼ぶ。保持荒さ gATRHeldPt と現在の入力値から算出）
+//| 荒さ未取得・基準ATR<=0 のときは 1.0（設定どおり）
+//| SwADR_Npn / SwADR_Lot は独立に判定する（ナンピン幅・ロットそれぞれON時のみ倍率を適用）
+//+------------------------------------------------------------------+
+void CalcATRScales()
+{
+   gATRScale=1.0;
+   gATRLotScale=1.0;
+   double R=gATRHeldPt;
+   if(R>0 && IptADRBasePt>0)
+   {
+      //ナンピン幅スケール（SwADR_Npn＝ON のときだけ）：荒さ÷基準、下限・上限でクランプ
+      if(SwADR_Npn==ModeONN)
+         gATRScale=MathMin(IptADRScaleMax,MathMax(IptADRScaleMin,R/IptADRBasePt));
+      //ロット倍率（SwADR_Lot＝ON のときだけ）：min(1.0, 基準÷荒さ)、下限でクランプ
+      if(SwADR_Lot==ModeONN)
+         gATRLotScale=MathMin(1.0,MathMax(IptADRLotScaleMin,IptADRBasePt/R));
+   }
+
+   //ログは倍率が大きく変わったとき（0.1以上）だけ出す。毎ティックは出さない
+   if(R>0 && (MathAbs(gATRScale-gATRLogScale)>=0.1 || MathAbs(gATRLotScale-gATRLogLot)>=0.1))
+   {
+      Print("[ATR] ",TimeToString(TimeCurrent(),TIME_DATE|TIME_MINUTES),
+            " 荒さ=",DoubleToString(R,1),"pt（確定ATR=",DoubleToString(gATRConfPt,1),"pt 今の足=",DoubleToString(gATRRawPt,1),
+            "pt）基準=",DoubleToString(IptADRBasePt,1),"pt 幅x",DoubleToString(gATRScale,2),
+            " ロットx",DoubleToString(gATRLotScale,2));
+      gATRLogScale=gATRScale;
+      gATRLogLot=gATRLotScale;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| ATR連動ロット：基準ロット×倍率を SYMBOL_VOLUME_STEP に切り捨て、最小ロット未満にはしない
 //| 基準ロットが最小ロット以下のときは縮めない（例：基準0.01はそのまま）
 //+------------------------------------------------------------------+
 double CalcScaledLot(double baseLot,double scale)
@@ -1384,21 +1460,23 @@ void ParameterFunc()
       gMaxLotDirS=IptMaxLotAutoS;
    }
 
-   //ADR連動ナンピン幅（方法A）：上で確定したナンピン幅にスケールを掛ける。設定値(gIntvF_*・入力値)は書き換えない
-   UpdateADRScale();
-   if(gADRScale!=1.0)
+   //ATR連動ナンピン幅：上で確定したナンピン幅にスケールを掛ける。設定値(gIntvF_*・入力値)は書き換えない
+   //荒さは毎ティック更新（UpdateATRRoughness）、倍率も毎ティック再計算（CalcATRScales）
+   UpdateATRRoughness();
+   CalcATRScales();
+   if(gATRScale!=1.0)
    {
-      gNpnIntvlF_B=(int)MathMax(1.0,MathRound(gNpnIntvlF_B*gADRScale));
-      gNpnIntvlF_S=(int)MathMax(1.0,MathRound(gNpnIntvlF_S*gADRScale));
+      gNpnIntvlF_B=(int)MathMax(1.0,MathRound(gNpnIntvlF_B*gATRScale));
+      gNpnIntvlF_S=(int)MathMax(1.0,MathRound(gNpnIntvlF_S*gATRScale));
    }
 
-   //ADR連動ロット調整：自動モードのみ倍率を掛ける。基準ロット(gLotsBseBF/SF)は書き換えず、毎回基準から実効ロットを計算する
+   //ATR連動ロット調整：自動モードのみ倍率を掛ける。基準ロット(gLotsBseBF/SF)は書き換えず、毎回基準から実効ロットを計算する
    gLotsBseBF_Eff=gLotsBseBF;
    gLotsBseSF_Eff=gLotsBseSF;
-   if(SwMainMode==ModeAutoEt && SwADR_Lot==ModeONN && gADRLotScale<1.0)
+   if(SwMainMode==ModeAutoEt && SwADR_Lot==ModeONN && gATRLotScale<1.0)
    {
-      gLotsBseBF_Eff=CalcScaledLot(gLotsBseBF,gADRLotScale);
-      gLotsBseSF_Eff=CalcScaledLot(gLotsBseSF,gADRLotScale);
+      gLotsBseBF_Eff=CalcScaledLot(gLotsBseBF,gATRLotScale);
+      gLotsBseSF_Eff=CalcScaledLot(gLotsBseSF,gATRLotScale);
    }
 }
 
@@ -1951,18 +2029,18 @@ void ComtDrawFinal()
    if(SwNpnMode_F==ModeNpn_C) msgA+=ComPaddingR("倍率",19)+ComPaddingL(dts2(gNpnMagni_modeC_F),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 買",17)+ComPaddingL(dts2(gNpnIntvlF_B),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 売",17)+ComPaddingL(dts2(gNpnIntvlF_S),8)+"\n";
-   //例：4500pt x1.50/ﾛｯﾄx0.67（OFFの項目は「幅OFF」「ﾛｯﾄOFF」）。ﾛｯﾄ倍率は自動モードのときだけ表示
-   string msgADR="";
-   if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN) msgADR="OFF";
-   else if(gADRPt<=0)                           msgADR="未取得";
+   //例：450pt x1.50/ﾛｯﾄx0.67（OFFの項目は「幅OFF」「ﾛｯﾄOFF」）。ﾛｯﾄ倍率は自動モードのときだけ表示
+   string msgATR="";
+   if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN) msgATR="OFF";
+   else if(gATRHeldPt<=0)                       msgATR="未取得";
    else
    {
-      msgADR=dts0(gADRPt)+"pt";
-      msgADR+=(SwADR_Npn==ModeONN) ? " x"+dts2(gADRScale) : " 幅OFF";
+      msgATR=dts0(gATRHeldPt)+"pt";
+      msgATR+=(SwADR_Npn==ModeONN) ? " x"+dts2(gATRScale) : " 幅OFF";
       if(SwMainMode==ModeAutoEt)
-         msgADR+=(SwADR_Lot==ModeONN) ? "/ﾛｯﾄx"+dts2(gADRLotScale) : "/ﾛｯﾄOFF";
+         msgATR+=(SwADR_Lot==ModeONN) ? "/ﾛｯﾄx"+dts2(gATRLotScale) : "/ﾛｯﾄOFF";
    }
-   msgA+=ComPaddingR("ADR/倍率",17)+ComPaddingL(msgADR,21)+"\n";
+   msgA+=ComPaddingR("ATR/倍率",17)+ComPaddingL(msgATR,21)+"\n";
    msgA+=ComPaddingR("ナンピン時間　",17)+ComPaddingL(dts0(gNpnInhTime),8)+"\n";
    msgA+=ComPaddingR("最大ナンピン数",12)+ComPaddingL(dts0(gNpnMaxNum),13)+"\n";
    msgA+=ComPaddingR("最大ロット数",12)+ComPaddingL(dts2(gMaxLots),14)+"\n";
