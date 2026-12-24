@@ -8,9 +8,11 @@
 //|    保持、ライブ時刻を日本時間(GMT+9)固定に変更                        |
 //|  v1.02 (2026-12-24) ナンピン幅ADR連動（方法A）を追加：                 |
 //|    実幅 = 設定幅 × (ADR ÷ 基準ADR)、スケールは上下限でクランプ        |
+//|  v1.03 (2026-12-24) ADR連動ロット調整（案B：減らすだけ）を追加：        |
+//|    ロット倍率 = min(1, 基準ADR÷ADR)、下限 IptADRLotScaleMin。自動のみ    |
 //+------------------------------------------------------------------+
 #property copyright "NAOKI"
-#property version   "1.02"
+#property version   "1.03"
 #include <Trade\Trade.mqh>
 
 //--- MT4の OP_BUY / OP_SELL 相当
@@ -123,7 +125,9 @@ input emONOFFMd              SwADR_Npn = ModeONN;      //　┣ADR連動ナン�
 input int                   IptADRPeriod = 14;         //　┣ADR期間（日）　確定した日足から集計
 input double                IptADRBasePt = 3000;       //　┣基準ADR（Point）　この値のとき設定幅どおり
 input double               IptADRScaleMin = 0.5;       //　┣スケール下限
-input double               IptADRScaleMax = 2.0;       //　┗スケール上限
+input double               IptADRScaleMax = 2.0;       //　┣スケール上限
+input emONOFFMd               SwADR_Lot = ModeONN;      //　┣ADR連動ロット調整　ON/OFF（倍率 = min(1, 基準ADR÷ADR)、自動モードのみ・減らすだけ）
+input double          IptADRLotScaleMin = 0.3;         //　┗ロット倍率の下限
 
 input string                SettingAuto = "-----------------------------------------------";//自動用共通設定------------------------------------
 input int                  Ipt1PosiTP_B = 50;          //　┣１ポジション時テイクプロフィット（Point）　買い
@@ -305,6 +309,7 @@ long tTicketB=0; long tTicketS=0;
 
 //--- ナンピン関連（ParameterFuncで設定される）
 double gLotsBseBF=0; double gLotsBseSF=0;
+double gLotsBseBF_Eff=0; double gLotsBseSF_Eff=0;   // 実効基準ロット（ADR倍率適用後。発注・パネル用。gLotsBseBF/SFは書き換えない）
 double gNpnMagni_modeB_F=0; double gNpnMagni_modeC_F=0;
 int    gNpnIntvlF_B=0; int gNpnIntvlF_S=0;
 int    gNpnInhTime=0;
@@ -327,6 +332,7 @@ int    gIntvF_S1=0; int gIntvF_S2=0; int gIntvF_S3=0;
 //--- ADR連動ナンピン幅（方法A）のキャッシュ（日足が変わったときだけ再計算）
 double   gADRPt=0;          // 直近ADR（Point換算）。OFF・取得失敗時は0
 double   gADRScale=1.0;     // ナンピン幅のスケール（1.0=設定どおり）
+double   gADRLotScale=1.0;  // ロット倍率（1.0=通常ロット。min(1, 基準ADR÷ADR)、下限 IptADRLotScaleMin）
 datetime gADRLastDay=0;     // ADRを最後に計算できた日（TimeCurrent()の日付の0:00）
 
 int gNextAry=0;
@@ -768,12 +774,12 @@ void OnTick()
    //--- Buy 1st
    if(FgEtryB=="Go")
    {
-      tTicketB=SendOrder(OP_BUY,gLotsBseBF,(long)AryMgicB[1][0]);
+      tTicketB=SendOrder(OP_BUY,gLotsBseBF_Eff,(long)AryMgicB[1][0]);
       if(0<tTicketB)
       {
          gTkt1stB=tTicketB;
          FgEtryB="Have";
-         if(FgErr) DrawTxt("ET","<  Buy 1st　Lot "+dts2(gLotsBseBF),clrWhite,20);
+         if(FgErr) DrawTxt("ET","<  Buy 1st　Lot "+dts2(gLotsBseBF_Eff),clrWhite,20);
          Print("★★★ HaveBuy 1st Ticket=",tTicketB,"  PosiNum=",NumPB);
       }
       else
@@ -796,7 +802,7 @@ void OnTick()
          NextAry_Fnc("BUY",(int)gMgcMaxB);
       }
       if(SwNpnMode_F==ModeNpn_B){ tLot=gLotsLastB*gNpnMagni_modeB_F; NextAry_Fnc("BUY",(int)gMgcMaxB); }
-      if(SwNpnMode_F==ModeNpn_C){ tLot=gLotsBseBF*NanpinMagInt("BUY",(int)gMgcMaxB,gNpnMagni_modeC_F); }
+      if(SwNpnMode_F==ModeNpn_C){ tLot=gLotsBseBF_Eff*NanpinMagInt("BUY",(int)gMgcMaxB,gNpnMagni_modeC_F); }
       if(SwNpnMode_F==ModeNpn_D){ tLot=gLots1stB; NextAry_Fnc("BUY",(int)gMgcMaxB); }
 
       double tMaxLot=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
@@ -824,12 +830,12 @@ void OnTick()
    //--- Sell 1st
    if(FgEtryS=="Go")
    {
-      tTicketS=SendOrder(OP_SELL,gLotsBseSF,(long)AryMgicS[1][0]);
+      tTicketS=SendOrder(OP_SELL,gLotsBseSF_Eff,(long)AryMgicS[1][0]);
       if(0<tTicketS)
       {
          gTkt1stS=tTicketS;
          FgEtryS="Have";
-         if(FgErr) DrawTxt("ET","<  Sell 1st Lot "+dts2(gLotsBseSF),clrWhite,20);
+         if(FgErr) DrawTxt("ET","<  Sell 1st Lot "+dts2(gLotsBseSF_Eff),clrWhite,20);
          Print("★★★ HaveSell 1st Ticket=",tTicketS,"  PosiNum=",NumPS);
       }
       else
@@ -852,7 +858,7 @@ void OnTick()
          NextAry_Fnc("SELL",(int)gMgcMaxS);
       }
       if(SwNpnMode_F==ModeNpn_B){ tLot=gLotsLastS*gNpnMagni_modeB_F; NextAry_Fnc("SELL",(int)gMgcMaxS); }
-      if(SwNpnMode_F==ModeNpn_C){ tLot=gLotsBseSF*NanpinMagInt("SELL",(int)gMgcMaxS,gNpnMagni_modeC_F); }
+      if(SwNpnMode_F==ModeNpn_C){ tLot=gLotsBseSF_Eff*NanpinMagInt("SELL",(int)gMgcMaxS,gNpnMagni_modeC_F); }
       if(SwNpnMode_F==ModeNpn_D){ tLot=gLots1stS; NextAry_Fnc("SELL",(int)gMgcMaxS); }
 
       double tMaxLot=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
@@ -1156,10 +1162,11 @@ double CalcADRPt()
 //+------------------------------------------------------------------+
 void UpdateADRScale()
 {
-   if(SwADR_Npn!=ModeONN)
+   if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN)
    {
       gADRPt=0;
       gADRScale=1.0;
+      gADRLotScale=1.0;
       return;
    }
 
@@ -1173,14 +1180,36 @@ void UpdateADRScale()
    {
       gADRPt=0;
       gADRScale=1.0;
+      gADRLotScale=1.0;
       return;
    }
 
    gADRPt=adr;
-   gADRScale=MathMin(IptADRScaleMax,MathMax(IptADRScaleMin,adr/IptADRBasePt));
+   //ナンピン幅スケール（SwADR_Npn＝ON のときだけ）
+   gADRScale=(SwADR_Npn==ModeONN) ? MathMin(IptADRScaleMax,MathMax(IptADRScaleMin,adr/IptADRBasePt)) : 1.0;
+   //ロット倍率（SwADR_Lot＝ON のときだけ）：min(1.0, 基準ADR÷ADR)、下限でクランプ
+   gADRLotScale=(SwADR_Lot==ModeONN) ? MathMin(1.0,MathMax(IptADRLotScaleMin,IptADRBasePt/adr)) : 1.0;
    gADRLastDay=nowDay;
    Print("[ADR] ",TimeToString(nowDay,TIME_DATE)," ADR=",DoubleToString(adr,1),"pt 基準=",DoubleToString(IptADRBasePt,1),
-         "pt スケール=",DoubleToString(gADRScale,3));
+         "pt スケール=",DoubleToString(gADRScale,3)," ロット倍率=",DoubleToString(gADRLotScale,3));
+}
+
+//+------------------------------------------------------------------+
+//| ADR連動ロット：基準ロット×倍率を SYMBOL_VOLUME_STEP に切り捨て、最小ロット未満にはしない
+//| 基準ロットが最小ロット以下のときは縮めない（例：基準0.01はそのまま）
+//+------------------------------------------------------------------+
+double CalcScaledLot(double baseLot,double scale)
+{
+   if(scale>=1.0) return(baseLot);
+   double minLot=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double step  =SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   int    vdig  =(int)SymbolInfoInteger(_Symbol,SYMBOL_VOLUME_DIGITS);
+   if(baseLot<=minLot) return(baseLot);
+
+   double lot=baseLot*scale;
+   if(step>0) lot=MathFloor(lot/step+1e-9)*step;
+   if(lot<minLot) lot=minLot;
+   return(NormalizeDouble(lot,vdig));
 }
 
 //+------------------------------------------------------------------+
@@ -1351,6 +1380,15 @@ void ParameterFunc()
    {
       gNpnIntvlF_B=(int)MathMax(1.0,MathRound(gNpnIntvlF_B*gADRScale));
       gNpnIntvlF_S=(int)MathMax(1.0,MathRound(gNpnIntvlF_S*gADRScale));
+   }
+
+   //ADR連動ロット調整：自動モードのみ倍率を掛ける。基準ロット(gLotsBseBF/SF)は書き換えず、毎回基準から実効ロットを計算する
+   gLotsBseBF_Eff=gLotsBseBF;
+   gLotsBseSF_Eff=gLotsBseSF;
+   if(SwMainMode==ModeAutoEt && SwADR_Lot==ModeONN && gADRLotScale<1.0)
+   {
+      gLotsBseBF_Eff=CalcScaledLot(gLotsBseBF,gADRLotScale);
+      gLotsBseSF_Eff=CalcScaledLot(gLotsBseSF,gADRLotScale);
    }
 }
 
@@ -1875,8 +1913,8 @@ void ComtDrawFinal()
       msgA+=ComPaddingR(msgTmZone,15)+"\n";
    }
 
-   msgA+=ComPaddingR("ロット　買",15)+ComPaddingL(dts2(gLotsBseBF),8)+"\n";
-   msgA+=ComPaddingR("ロット　売",15)+ComPaddingL(dts2(gLotsBseSF),8)+"\n";
+   msgA+=ComPaddingR("ロット　買",15)+ComPaddingL(dts2(gLotsBseBF_Eff),8)+"\n";
+   msgA+=ComPaddingR("ロット　売",15)+ComPaddingL(dts2(gLotsBseSF_Eff),8)+"\n";
 
    if(SwMainMode==ModeAutoEt)
    {
@@ -1903,7 +1941,17 @@ void ComtDrawFinal()
    if(SwNpnMode_F==ModeNpn_C) msgA+=ComPaddingR("倍率",19)+ComPaddingL(dts2(gNpnMagni_modeC_F),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 買",17)+ComPaddingL(dts2(gNpnIntvlF_B),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 売",17)+ComPaddingL(dts2(gNpnIntvlF_S),8)+"\n";
-   msgA+=ComPaddingR("ADR/倍率",17)+ComPaddingL((SwADR_Npn!=ModeONN) ? "OFF" : (gADRPt<=0 ? "未取得" : dts0(gADRPt)+"pt x"+dts2(gADRScale)),13)+"\n";
+   //例：4500pt x1.50/ﾛｯﾄx0.67（OFFの項目は「幅OFF」「ﾛｯﾄOFF」）
+   string msgADR="";
+   if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN) msgADR="OFF";
+   else if(gADRPt<=0)                           msgADR="未取得";
+   else
+   {
+      msgADR=dts0(gADRPt)+"pt";
+      msgADR+=(SwADR_Npn==ModeONN) ? " x"+dts2(gADRScale) : " 幅OFF";
+      msgADR+=(SwADR_Lot==ModeONN) ? "/ﾛｯﾄx"+dts2(gADRLotScale) : "/ﾛｯﾄOFF";
+   }
+   msgA+=ComPaddingR("ADR/倍率",17)+ComPaddingL(msgADR,13)+"\n";
    msgA+=ComPaddingR("ナンピン時間　",17)+ComPaddingL(dts0(gNpnInhTime),8)+"\n";
    msgA+=ComPaddingR("最大ナンピン数",12)+ComPaddingL(dts0(gNpnMaxNum),13)+"\n";
    msgA+=ComPaddingR("最大ロット数",12)+ComPaddingL(dts2(gMaxLots),14)+"\n";
