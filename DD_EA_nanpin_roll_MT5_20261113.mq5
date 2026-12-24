@@ -10,9 +10,11 @@
 //|    実幅 = 設定幅 × (ADR ÷ 基準ADR)、スケールは上下限でクランプ        |
 //|  v1.03 (2026-12-24) ADR連動ロット調整（案B：減らすだけ）を追加：        |
 //|    ロット倍率 = min(1, 基準ADR÷ADR)、下限 IptADRLotScaleMin。自動のみ    |
+//|  v1.04 (2026-12-24) レビュー指摘修正：CalcScaledLot の桁数をstepから算出、  |
+//|    裁量時の実効ロット再代入、ADR取得失敗時は前回倍率を保持、パネル表示調整  |
 //+------------------------------------------------------------------+
 #property copyright "NAOKI"
-#property version   "1.03"
+#property version   "1.04"
 #include <Trade\Trade.mqh>
 
 //--- MT4の OP_BUY / OP_SELL 相当
@@ -635,6 +637,9 @@ void OnTick()
    {
       if(NumSaiPB>0) gLotsBseBF=AryMgicB[0][2];
       if(NumSaiPS>0) gLotsBseSF=AryMgicS[0][2];
+      //基準ロットを上書きした直後に実効ロットを再代入（ParameterFunc()の古い値を使わない）
+      gLotsBseBF_Eff=gLotsBseBF;
+      gLotsBseSF_Eff=gLotsBseSF;
    }
 
    //動作フラグ（即時稼働のため常にtrue）
@@ -1158,7 +1163,7 @@ double CalcADRPt()
 
 //+------------------------------------------------------------------+
 //| ADR連動スケールを更新する（日が変わったときだけ再計算してキャッシュ）
-//| 取得失敗時はスケール1.0にして、日付は記録せず次のティックで再試行する
+//| 取得失敗時は前回有効値を保持（起動直後は初期値1.0）。日付は記録せず次のティックで再試行する
 //+------------------------------------------------------------------+
 void UpdateADRScale()
 {
@@ -1178,9 +1183,7 @@ void UpdateADRScale()
    double adr=CalcADRPt();
    if(adr<=0 || IptADRBasePt<=0)
    {
-      gADRPt=0;
-      gADRScale=1.0;
-      gADRLotScale=1.0;
+      //取得失敗：倍率は前回有効値を保持（gADRPt も前回値のまま）。gADRLastDay は更新しないので次のティックで再試行
       return;
    }
 
@@ -1203,8 +1206,15 @@ double CalcScaledLot(double baseLot,double scale)
    if(scale>=1.0) return(baseLot);
    double minLot=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
    double step  =SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
-   int    vdig  =(int)SymbolInfoInteger(_Symbol,SYMBOL_VOLUME_DIGITS);
    if(baseLot<=minLot) return(baseLot);
+
+   //小数桁数は SYMBOL_VOLUME_STEP から算出（step=0.01→2桁、0.001→3桁、1.0→0桁）
+   int vdig=2;
+   if(step>0)
+   {
+      vdig=0;
+      while(vdig<8 && MathAbs(step*MathPow(10.0,vdig)-MathRound(step*MathPow(10.0,vdig)))>1e-9) vdig++;
+   }
 
    double lot=baseLot*scale;
    if(step>0) lot=MathFloor(lot/step+1e-9)*step;
@@ -1941,7 +1951,7 @@ void ComtDrawFinal()
    if(SwNpnMode_F==ModeNpn_C) msgA+=ComPaddingR("倍率",19)+ComPaddingL(dts2(gNpnMagni_modeC_F),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 買",17)+ComPaddingL(dts2(gNpnIntvlF_B),8)+"\n";
    msgA+=ComPaddingR("ナンピン幅 売",17)+ComPaddingL(dts2(gNpnIntvlF_S),8)+"\n";
-   //例：4500pt x1.50/ﾛｯﾄx0.67（OFFの項目は「幅OFF」「ﾛｯﾄOFF」）
+   //例：4500pt x1.50/ﾛｯﾄx0.67（OFFの項目は「幅OFF」「ﾛｯﾄOFF」）。ﾛｯﾄ倍率は自動モードのときだけ表示
    string msgADR="";
    if(SwADR_Npn!=ModeONN && SwADR_Lot!=ModeONN) msgADR="OFF";
    else if(gADRPt<=0)                           msgADR="未取得";
@@ -1949,9 +1959,10 @@ void ComtDrawFinal()
    {
       msgADR=dts0(gADRPt)+"pt";
       msgADR+=(SwADR_Npn==ModeONN) ? " x"+dts2(gADRScale) : " 幅OFF";
-      msgADR+=(SwADR_Lot==ModeONN) ? "/ﾛｯﾄx"+dts2(gADRLotScale) : "/ﾛｯﾄOFF";
+      if(SwMainMode==ModeAutoEt)
+         msgADR+=(SwADR_Lot==ModeONN) ? "/ﾛｯﾄx"+dts2(gADRLotScale) : "/ﾛｯﾄOFF";
    }
-   msgA+=ComPaddingR("ADR/倍率",17)+ComPaddingL(msgADR,13)+"\n";
+   msgA+=ComPaddingR("ADR/倍率",17)+ComPaddingL(msgADR,21)+"\n";
    msgA+=ComPaddingR("ナンピン時間　",17)+ComPaddingL(dts0(gNpnInhTime),8)+"\n";
    msgA+=ComPaddingR("最大ナンピン数",12)+ComPaddingL(dts0(gNpnMaxNum),13)+"\n";
    msgA+=ComPaddingR("最大ロット数",12)+ComPaddingL(dts2(gMaxLots),14)+"\n";
